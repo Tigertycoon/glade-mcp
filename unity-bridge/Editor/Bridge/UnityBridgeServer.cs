@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Specialized;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,13 +24,26 @@ namespace GladeAgenticAI.Bridge
     [InitializeOnLoad]
     public static class UnityBridgeServer
     {
-        private static HttpListener _listener;
+        private static readonly object ServerLifecycleLock = new object();
+        private static TcpListener _listener;
         private static Thread _listenerThread;
-        private static bool _isRunning = false;
-        private static readonly Queue<HttpListenerContext> _requestQueue = new Queue<HttpListenerContext>();
+        private static volatile bool _isRunning = false;
+        private static readonly Queue<BridgeHttpContext> _requestQueue = new Queue<BridgeHttpContext>();
+        private static readonly object ActiveClientsLock = new object();
+        private static readonly HashSet<TcpClient> ActiveClients = new HashSet<TcpClient>();
         private static DateTime _lastRequestTime = DateTime.MinValue;
         private const int Port = 8765;
+        private const int MaxHeaderBytes = 64 * 1024;
+        private const int MaxRequestBodyBytes = 128 * 1024 * 1024;
         private static readonly string BaseUrl = $"http://localhost:{Port}/";
+        private const int MaxStartAttempts = 8;
+        private const double InitialStartDelaySeconds = 0.25;
+        private const double MaxRetryDelaySeconds = 2.0;
+        private const double PersistentRetryDelaySeconds = 5.0;
+        private static int _startAttempt;
+        private static bool _startScheduled;
+        private static bool _persistentRetryAnnounced;
+        private static double _nextStartAttemptAt;
 
         // Console / runtime-error capture lives in RuntimeLogStream.cs (a
         // proper [InitializeOnLoad] service with a 500-entry ring buffer +
@@ -58,9 +73,123 @@ namespace GladeAgenticAI.Bridge
         // longer is dead inventory — the upstream caller has already given up.
         private const double AsyncToolDeadlineSeconds = 300.0;
 
+        private sealed class BridgeHttpRequest
+        {
+            public string HttpMethod;
+            public Uri Url;
+            public NameValueCollection Headers;
+            public NameValueCollection QueryString;
+            public Stream InputStream;
+            public Encoding ContentEncoding;
+        }
+
+        private sealed class BridgeHttpResponse
+        {
+            private readonly object _sync = new object();
+            private readonly TcpClient _client;
+            private readonly NameValueCollection _headers = new NameValueCollection();
+            private bool _closed;
+
+            public BridgeHttpResponse(TcpClient client)
+            {
+                _client = client;
+            }
+
+            public string ContentType { get; set; }
+            public long ContentLength64 { get; set; }
+            public int StatusCode { get; set; } = 200;
+
+            public void AddHeader(string name, string value)
+            {
+                if (string.IsNullOrEmpty(name) || value == null)
+                    return;
+                _headers[name] = value;
+            }
+
+            public void Close()
+            {
+                WriteAndClose(Array.Empty<byte>());
+            }
+
+            public void Abort()
+            {
+                lock (_sync)
+                {
+                    if (_closed)
+                        return;
+                    _closed = true;
+                }
+                CloseClient(_client);
+            }
+
+            public void WriteAndClose(byte[] body)
+            {
+                lock (_sync)
+                {
+                    if (_closed)
+                        return;
+                    _closed = true;
+                }
+
+                body = body ?? Array.Empty<byte>();
+                ContentLength64 = body.LongLength;
+                try
+                {
+                    NetworkStream stream = _client.GetStream();
+                    var header = new StringBuilder();
+                    header.Append("HTTP/1.1 ").Append(StatusCode).Append(' ')
+                        .Append(GetReasonPhrase(StatusCode)).Append("\r\n");
+                    if (!string.IsNullOrEmpty(ContentType))
+                        header.Append("Content-Type: ").Append(ContentType).Append("\r\n");
+                    header.Append("Content-Length: ").Append(ContentLength64).Append("\r\n");
+                    header.Append("Connection: close\r\n");
+                    foreach (string name in _headers.AllKeys)
+                        header.Append(name).Append(": ").Append(_headers[name]).Append("\r\n");
+                    header.Append("\r\n");
+
+                    byte[] headerBytes = Encoding.ASCII.GetBytes(header.ToString());
+                    stream.Write(headerBytes, 0, headerBytes.Length);
+                    if (body.Length > 0)
+                        stream.Write(body, 0, body.Length);
+                    stream.Flush();
+                }
+                finally
+                {
+                    CloseClient(_client);
+                }
+            }
+
+            private static string GetReasonPhrase(int statusCode)
+            {
+                switch (statusCode)
+                {
+                    case 200: return "OK";
+                    case 400: return "Bad Request";
+                    case 403: return "Forbidden";
+                    case 404: return "Not Found";
+                    case 413: return "Payload Too Large";
+                    case 500: return "Internal Server Error";
+                    case 503: return "Service Unavailable";
+                    default: return "Response";
+                }
+            }
+        }
+
+        private sealed class BridgeHttpContext
+        {
+            public BridgeHttpContext(BridgeHttpRequest request, BridgeHttpResponse response)
+            {
+                Request = request;
+                Response = response;
+            }
+
+            public BridgeHttpRequest Request { get; }
+            public BridgeHttpResponse Response { get; }
+        }
+
         private sealed class PendingAsyncCall
         {
-            public HttpListenerContext Context;
+            public BridgeHttpContext Context;
             public IAsyncToolHandle Handle;
             public string ToolName;
             public DateTime Deadline;
@@ -80,13 +209,27 @@ namespace GladeAgenticAI.Bridge
 
         static UnityBridgeServer()
         {
+            // Asset import workers and batch jobs load editor assemblies too. They must
+            // never own the interactive editor's project-wide MCP port.
+            if (!CanOwnServer())
+                return;
+
             EditorApplication.update += ProcessRequests;
             CompilationPipeline.compilationFinished -= OnCompilationFinished;
             CompilationPipeline.compilationFinished += OnCompilationFinished;
+            AssemblyReloadEvents.beforeAssemblyReload -= StopServer;
+            AssemblyReloadEvents.beforeAssemblyReload += StopServer;
+            EditorApplication.quitting -= StopServer;
+            EditorApplication.quitting += StopServer;
             // Runtime log capture is owned by RuntimeLogStream ([InitializeOnLoad]
             // in unity-bridge/Editor/Services/RuntimeLogStream.cs). It subscribes
             // on its own static ctor; no hookup needed here.
-            StartServer();
+            ScheduleStart(InitialStartDelaySeconds, true);
+        }
+
+        private static bool CanOwnServer()
+        {
+            return !Application.isBatchMode && !AssetDatabase.IsAssetImportWorkerProcess();
         }
 
         private static void OnCompilationFinished(object obj)
@@ -99,36 +242,115 @@ namespace GladeAgenticAI.Bridge
         /// </summary>
         public static void StartServer()
         {
-            if (_isRunning)
-            {
-                Debug.Log("[UnityBridge] Server already running");
+            if (!CanOwnServer())
                 return;
-            }
 
-            try
+            CancelScheduledStart();
+            _startAttempt = 0;
+            _persistentRetryAnnounced = false;
+            TryStartServer();
+        }
+
+        private static void ScheduleStart(double delaySeconds, bool resetAttempts)
+        {
+            if (!CanOwnServer())
+                return;
+            if (resetAttempts)
+                _startAttempt = 0;
+            _nextStartAttemptAt = EditorApplication.timeSinceStartup + Math.Max(0.0, delaySeconds);
+            if (_startScheduled)
+                return;
+            _startScheduled = true;
+            EditorApplication.update += TryScheduledStart;
+        }
+
+        private static void CancelScheduledStart()
+        {
+            if (!_startScheduled)
+                return;
+            _startScheduled = false;
+            EditorApplication.update -= TryScheduledStart;
+        }
+
+        private static void TryScheduledStart()
+        {
+            if (EditorApplication.timeSinceStartup < _nextStartAttemptAt)
+                return;
+            CancelScheduledStart();
+            TryStartServer();
+        }
+
+        private static void TryStartServer()
+        {
+            TcpListener listener = null;
+            lock (ServerLifecycleLock)
             {
-                _listener = new HttpListener();
-                _listener.Prefixes.Add(BaseUrl);
-                _listener.Start();
-                _isRunning = true;
-
-                _listenerThread = new Thread(ListenForRequests)
+                if (_isRunning)
                 {
-                    IsBackground = true,
-                    Name = "UnityBridgeServer"
-                };
-                _listenerThread.Start();
+                    Debug.Log("[UnityBridge] Server already running");
+                    return;
+                }
 
-                Debug.Log($"[UnityBridge] ✅ Server started successfully on {BaseUrl}");
-                Debug.Log($"[UnityBridge] 📋 Ready to accept requests. Tools list endpoint: {BaseUrl}api/tools/list");
-                BridgeDiagnostics.Info("StartServer", $"Bridge started on {BaseUrl}");
+                try
+                {
+                    listener = new TcpListener(IPAddress.IPv6Any, Port);
+                    listener.Server.DualMode = true;
+                    listener.Start();
+                    _listener = listener;
+                    _isRunning = true;
+
+                    _listenerThread = new Thread(() => ListenForRequests(listener))
+                    {
+                        IsBackground = true,
+                        Name = "UnityBridgeServer"
+                    };
+                    _listenerThread.Start();
+                }
+                catch (Exception e)
+                {
+                    _isRunning = false;
+                    if (ReferenceEquals(_listener, listener))
+                        _listener = null;
+                    _listenerThread = null;
+                    try { listener?.Stop(); } catch { }
+
+                    _startAttempt = Math.Min(_startAttempt + 1, MaxStartAttempts);
+                    if (_startAttempt < MaxStartAttempts)
+                    {
+                        double delay = Math.Min(MaxRetryDelaySeconds,
+                            InitialStartDelaySeconds * Math.Pow(2.0, _startAttempt - 1));
+                        Debug.LogWarning($"[UnityBridge] Start attempt {_startAttempt}/{MaxStartAttempts} failed: {e.Message}. Retrying in {delay:0.00}s.");
+                        BridgeDiagnostics.Info("StartServer", $"Attempt {_startAttempt}/{MaxStartAttempts} failed; retry in {delay:0.00}s: {e.Message}");
+                        ScheduleStart(delay, false);
+                    }
+                    else
+                    {
+                        if (!_persistentRetryAnnounced)
+                        {
+                            _persistentRetryAnnounced = true;
+                            Debug.LogError(
+                                $"[UnityBridge] Port {Port} is still unavailable after {MaxStartAttempts} attempts: {e.Message}. " +
+                                $"The bridge will keep retrying every {PersistentRetryDelaySeconds:0}s until the previous owner exits.");
+                            BridgeDiagnostics.Error(
+                                "StartServer",
+                                $"Port unavailable after {MaxStartAttempts} attempts; continuing every " +
+                                $"{PersistentRetryDelaySeconds:0}s: {e.Message}");
+                        }
+                        ScheduleStart(PersistentRetryDelaySeconds, false);
+                    }
+                    return;
+                }
+
             }
-            catch (Exception e)
-            {
-                Debug.LogError($"[UnityBridge] Failed to start server: {e.Message}");
-                BridgeDiagnostics.Error("StartServer", $"Failed to start: {e.Message}");
-                _isRunning = false;
-            }
+
+            bool recoveredFromPersistentRetry = _persistentRetryAnnounced;
+            _startAttempt = 0;
+            _persistentRetryAnnounced = false;
+            if (recoveredFromPersistentRetry)
+                Debug.Log($"[UnityBridge] Port {Port} became available; bridge recovered after background retries.");
+            Debug.Log($"[UnityBridge] ✅ Server started successfully on {BaseUrl}");
+            Debug.Log($"[UnityBridge] 📋 Ready to accept requests. Tools list endpoint: {BaseUrl}api/tools/list");
+            BridgeDiagnostics.Info("StartServer", $"Bridge started on {BaseUrl}");
         }
 
         /// <summary>
@@ -136,13 +358,24 @@ namespace GladeAgenticAI.Bridge
         /// </summary>
         public static void StopServer()
         {
-            if (!_isRunning)
-                return;
+            CancelScheduledStart();
 
-            _isRunning = false;
-            _listener?.Stop();
-            _listener?.Close();
-            _listener = null;
+            TcpListener listener;
+            Thread listenerThread;
+            lock (ServerLifecycleLock)
+            {
+                _isRunning = false;
+                listener = _listener;
+                listenerThread = _listenerThread;
+                _listener = null;
+                _listenerThread = null;
+            }
+            try { listener?.Stop(); } catch { }
+            CloseAllActiveClients();
+
+            bool listenerThreadStopped = true;
+            if (listenerThread != null && listenerThread != Thread.CurrentThread && listenerThread.IsAlive)
+                listenerThreadStopped = listenerThread.Join(2000);
 
             // Drop any in-flight async tool handles. Don't try to send a
             // graceful error to the client — at this point we may be in
@@ -151,6 +384,7 @@ namespace GladeAgenticAI.Bridge
             foreach (var pending in _pendingAsync)
             {
                 try { pending.Handle.Dispose(); } catch { /* ignore */ }
+                try { pending.Context?.Response.Abort(); } catch { }
             }
             _pendingAsync.Clear();
 
@@ -169,6 +403,12 @@ namespace GladeAgenticAI.Bridge
                 }
             }
 
+            if (!listenerThreadStopped)
+            {
+                Debug.LogWarning("[UnityBridge] Listener thread did not stop within 2 seconds");
+                BridgeDiagnostics.Error("StopServer", "Listener thread did not stop within 2 seconds");
+            }
+
             Debug.Log("[UnityBridge] Server stopped");
             BridgeDiagnostics.Info(
                 "StopServer",
@@ -184,53 +424,212 @@ namespace GladeAgenticAI.Bridge
         {
             BridgeDiagnostics.Info("RestartServer", "Restart requested");
             StopServer();
-            StartServer();
+            ScheduleStart(InitialStartDelaySeconds, true);
         }
 
         /// <summary>
         /// Background thread that accepts HTTP connections
         /// </summary>
-        private static void ListenForRequests()
+        private static void ListenForRequests(TcpListener listener)
         {
-            while (_isRunning && _listener != null && _listener.IsListening)
+            while (_isRunning && ReferenceEquals(_listener, listener))
             {
                 try
                 {
-                    var context = _listener.GetContext();
-                    lock (_requestQueue)
+                    TcpClient client = listener.AcceptTcpClient();
+                    if (!_isRunning || !ReferenceEquals(_listener, listener))
                     {
-                        _requestQueue.Enqueue(context);
-                    }
-                }
-                catch (HttpListenerException)
-                {
-                    // Server stopped
-                    break;
-                }
-                catch (System.Threading.ThreadAbortException)
-                {
-                    // Unity domain reload - expected, exit quietly
-                    // ThreadAbortException automatically re-throws, but we're breaking anyway
-                    break;
-                }
-                catch (Exception e)
-                {
-                    // Check if this is a thread abort (Unity domain reload)
-                    // ThreadAbortException message often contains "Thread was being aborted"
-                    if (e is System.Threading.ThreadAbortException || 
-                        e.Message.Contains("Thread was being aborted", System.StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Unity domain reload - expected, exit quietly
+                        CloseClient(client);
                         break;
                     }
-                    
-                    // Only log other errors if not shutting down
-                    if (_isRunning)
+                    if (!IsLoopbackClient(client))
                     {
-                        Debug.LogError($"[UnityBridge] Error accepting request: {e.Message}");
+                        CloseClient(client);
+                        continue;
                     }
+                    client.ReceiveTimeout = 10000;
+                    client.SendTimeout = 10000;
+                    RegisterActiveClient(client);
+                    TcpClient acceptedClient = client;
+                    ThreadPool.QueueUserWorkItem(_ => ReadAndQueueRequest(listener, acceptedClient));
+                }
+                catch (SocketException)
+                {
+                    if (!_isRunning || !ReferenceEquals(_listener, listener)) break;
+                }
+                catch (ObjectDisposedException) { break; }
+                catch (System.Threading.ThreadAbortException) { break; }
+                catch (Exception e)
+                {
+                    if (_isRunning && ReferenceEquals(_listener, listener))
+                        Debug.LogError($"[UnityBridge] Error accepting request: {e.Message}");
                 }
             }
+        }
+
+        private static void ReadAndQueueRequest(TcpListener owner, TcpClient client)
+        {
+            try
+            {
+                NetworkStream stream = client.GetStream();
+                byte[] headerBytes = ReadHeaderBytes(stream);
+                if (headerBytes == null) { CloseClient(client); return; }
+
+                string[] lines = Encoding.ASCII.GetString(headerBytes).Split(new[] { "\r\n" }, StringSplitOptions.None);
+                string[] requestLine = lines[0].Split(new[] { ' ' }, 3, StringSplitOptions.RemoveEmptyEntries);
+                if (requestLine.Length < 2) { SendProtocolError(client, 400, "Bad Request"); return; }
+
+                var headers = new NameValueCollection();
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    if (string.IsNullOrEmpty(lines[i])) continue;
+                    int colon = lines[i].IndexOf(':');
+                    if (colon <= 0) continue;
+                    headers.Add(lines[i].Substring(0, colon).Trim(), lines[i].Substring(colon + 1).Trim());
+                }
+
+                int contentLength = 0;
+                string contentLengthText = headers["Content-Length"];
+                if (!string.IsNullOrEmpty(contentLengthText) &&
+                    (!int.TryParse(contentLengthText, out contentLength) || contentLength < 0))
+                { SendProtocolError(client, 400, "Invalid Content-Length"); return; }
+                if (contentLength > MaxRequestBodyBytes)
+                { SendProtocolError(client, 413, "Payload Too Large"); return; }
+
+                string expect = headers["Expect"];
+                if (!string.IsNullOrEmpty(expect) && expect.IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    byte[] continueBytes = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                    stream.Write(continueBytes, 0, continueBytes.Length);
+                    stream.Flush();
+                }
+
+                byte[] body = new byte[contentLength];
+                if (!ReadExact(stream, body, contentLength))
+                { SendProtocolError(client, 400, "Incomplete request body"); return; }
+
+                Uri url;
+                string target = requestLine[1];
+                if (!Uri.TryCreate(target, UriKind.Absolute, out url))
+                {
+                    if (!target.StartsWith("/", StringComparison.Ordinal)) target = "/" + target;
+                    url = new Uri($"http://localhost:{Port}{target}");
+                }
+
+                var request = new BridgeHttpRequest
+                {
+                    HttpMethod = requestLine[0].ToUpperInvariant(), Url = url, Headers = headers,
+                    QueryString = ParseQueryString(url.Query), InputStream = new MemoryStream(body, false),
+                    ContentEncoding = ReadContentEncoding(headers["Content-Type"])
+                };
+                var context = new BridgeHttpContext(request, new BridgeHttpResponse(client));
+                if (!_isRunning || !ReferenceEquals(_listener, owner))
+                { context.Response.Abort(); return; }
+                lock (_requestQueue) { _requestQueue.Enqueue(context); }
+            }
+            catch (Exception) { CloseClient(client); }
+        }
+
+        private static byte[] ReadHeaderBytes(Stream stream)
+        {
+            var buffer = new byte[MaxHeaderBytes];
+            int count = 0;
+            while (count < buffer.Length)
+            {
+                int value = stream.ReadByte();
+                if (value < 0) return null;
+                buffer[count++] = (byte)value;
+                if (count >= 4 && buffer[count - 4] == '\r' && buffer[count - 3] == '\n' &&
+                    buffer[count - 2] == '\r' && buffer[count - 1] == '\n')
+                {
+                    var result = new byte[count - 4];
+                    Buffer.BlockCopy(buffer, 0, result, 0, result.Length);
+                    return result;
+                }
+            }
+            return null;
+        }
+
+        private static bool ReadExact(Stream stream, byte[] buffer, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read <= 0) return false;
+                offset += read;
+            }
+            return true;
+        }
+
+        private static Encoding ReadContentEncoding(string contentType)
+        {
+            if (!string.IsNullOrEmpty(contentType))
+            {
+                int index = contentType.IndexOf("charset=", StringComparison.OrdinalIgnoreCase);
+                if (index >= 0)
+                {
+                    string charset = contentType.Substring(index + 8).Split(';')[0].Trim().Trim('"');
+                    try { return Encoding.GetEncoding(charset); } catch { }
+                }
+            }
+            return Encoding.UTF8;
+        }
+
+        private static NameValueCollection ParseQueryString(string query)
+        {
+            var values = new NameValueCollection();
+            if (string.IsNullOrEmpty(query)) return values;
+            string valueText = query[0] == '?' ? query.Substring(1) : query;
+            foreach (string pair in valueText.Split('&'))
+            {
+                if (string.IsNullOrEmpty(pair)) continue;
+                int equals = pair.IndexOf('=');
+                string name = equals < 0 ? pair : pair.Substring(0, equals);
+                string value = equals < 0 ? string.Empty : pair.Substring(equals + 1);
+                values.Add(UrlDecode(name), UrlDecode(value));
+            }
+            return values;
+        }
+
+        private static string UrlDecode(string value)
+        {
+            try { return Uri.UnescapeDataString((value ?? string.Empty).Replace("+", " ")); }
+            catch { return value ?? string.Empty; }
+        }
+
+        private static bool IsLoopbackClient(TcpClient client)
+        {
+            var endpoint = client.Client.RemoteEndPoint as IPEndPoint;
+            if (endpoint == null) return false;
+            IPAddress address = endpoint.Address;
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            return IPAddress.IsLoopback(address);
+        }
+
+        private static void RegisterActiveClient(TcpClient client)
+        { lock (ActiveClientsLock) { ActiveClients.Add(client); } }
+
+        private static void CloseClient(TcpClient client)
+        {
+            if (client == null) return;
+            lock (ActiveClientsLock) { ActiveClients.Remove(client); }
+            try { client.Client?.Shutdown(SocketShutdown.Both); } catch { }
+            try { client.Close(); } catch { }
+        }
+
+        private static void CloseAllActiveClients()
+        {
+            TcpClient[] clients;
+            lock (ActiveClientsLock) { clients = ActiveClients.ToArray(); }
+            foreach (TcpClient client in clients) CloseClient(client);
+        }
+
+        private static void SendProtocolError(TcpClient client, int statusCode, string message)
+        {
+            var response = new BridgeHttpResponse(client) { StatusCode = statusCode, ContentType = "application/json" };
+            string safeMessage = (message ?? "Bad Request").Replace("\\", "\\\\").Replace("\"", "\\\"");
+            response.WriteAndClose(Encoding.UTF8.GetBytes($"{{\"error\":\"{safeMessage}\"}}"));
         }
 
         /// <summary>
@@ -248,12 +647,12 @@ namespace GladeAgenticAI.Bridge
             if (!_isRunning)
                 return;
 
-            List<HttpListenerContext> toProcess = null;
+            List<BridgeHttpContext> toProcess = null;
             lock (_requestQueue)
             {
                 if (_requestQueue.Count > 0)
                 {
-                    toProcess = new List<HttpListenerContext>(_requestQueue.Count);
+                    toProcess = new List<BridgeHttpContext>(_requestQueue.Count);
                     while (_requestQueue.Count > 0)
                     {
                         toProcess.Add(_requestQueue.Dequeue());
@@ -389,7 +788,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle an HTTP request
         /// </summary>
-        private static void HandleRequest(HttpListenerContext context)
+        private static void HandleRequest(BridgeHttpContext context)
         {
             var request = context.Request;
             var response = context.Response;
@@ -537,7 +936,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/health
         /// </summary>
-        private static void HandleHealth(HttpListenerContext context)
+        private static void HandleHealth(BridgeHttpContext context)
         {
             var (bridgeVersion, bridgeKind) = ReadBridgePackageInfo();
             var response = new HealthResponse
@@ -641,7 +1040,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/compilation/status
         /// </summary>
-        private static void HandleCompilationStatus(HttpListenerContext context)
+        private static void HandleCompilationStatus(BridgeHttpContext context)
         {
             bool isCompiling = EditorApplication.isCompiling;
             var response = new CompilationStatusResponse
@@ -664,7 +1063,7 @@ namespace GladeAgenticAI.Bridge
         /// toolName + position, which is sufficient given the typical case
         /// is one async tool in flight at a time.
         /// </summary>
-        private static void HandleAsyncProgress(HttpListenerContext context)
+        private static void HandleAsyncProgress(BridgeHttpContext context)
         {
             var now = DateTime.UtcNow;
             var snapshots = new List<(string toolName, IAsyncToolHandle handle, DateTime startedAt)>(_pendingAsync.Count);
@@ -726,7 +1125,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/tools/list
         /// </summary>
-        private static void HandleToolsList(HttpListenerContext context)
+        private static void HandleToolsList(BridgeHttpContext context)
         {
             try
             {
@@ -761,7 +1160,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/tools/execute
         /// </summary>
-        private static void HandleToolExecute(HttpListenerContext context)
+        private static void HandleToolExecute(BridgeHttpContext context)
         {
             try
             {
@@ -875,7 +1274,7 @@ namespace GladeAgenticAI.Bridge
         /// Collect-all error model: partial failures are returned per-result so
         /// the AI can see which steps succeeded and retry only the failed ones.
         /// </summary>
-        private static void HandleBatchExecute(HttpListenerContext context)
+        private static void HandleBatchExecute(BridgeHttpContext context)
         {
             try
             {
@@ -1001,7 +1400,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/context/gather
         /// </summary>
-        private static void HandleContextGather(HttpListenerContext context)
+        private static void HandleContextGather(BridgeHttpContext context)
         {
             try
             {
@@ -1065,7 +1464,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/scripts/list
         /// </summary>
-        private static void HandleScriptList(HttpListenerContext context)
+        private static void HandleScriptList(BridgeHttpContext context)
         {
             try
             {
@@ -1123,7 +1522,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/scripts/content - Get content of multiple scripts
         /// </summary>
-        private static void HandleScriptContent(HttpListenerContext context)
+        private static void HandleScriptContent(BridgeHttpContext context)
         {
             try
             {
@@ -1198,7 +1597,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/assets/list
         /// </summary>
-        private static void HandleAssetList(HttpListenerContext context)
+        private static void HandleAssetList(BridgeHttpContext context)
         {
             try
             {
@@ -1272,7 +1671,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle GET /api/errors/context
         /// </summary>
-        private static void HandleGetErrorContext(HttpListenerContext context)
+        private static void HandleGetErrorContext(BridgeHttpContext context)
         {
             try
             {
@@ -1304,7 +1703,7 @@ namespace GladeAgenticAI.Bridge
         /// underlying ring buffer. Wire shape preserved exactly so the
         /// renderer's useConsoleWatcher.ts continues to work unchanged.
         /// </summary>
-        private static void HandleConsoleEvents(HttpListenerContext context)
+        private static void HandleConsoleEvents(BridgeHttpContext context)
         {
             var snapshot = RuntimeLogStream.DrainWithConditionDedup();
 
@@ -1326,7 +1725,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/file/backup
         /// </summary>
-        private static void HandleFileBackup(HttpListenerContext context)
+        private static void HandleFileBackup(BridgeHttpContext context)
         {
             try
             {
@@ -1420,7 +1819,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/gameobject/backup
         /// </summary>
-        private static void HandleGameObjectBackup(HttpListenerContext context)
+        private static void HandleGameObjectBackup(BridgeHttpContext context)
         {
             try
             {
@@ -1478,7 +1877,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/backup/exists
         /// </summary>
-        private static void HandleBackupExists(HttpListenerContext context)
+        private static void HandleBackupExists(BridgeHttpContext context)
         {
             try
             {
@@ -1536,7 +1935,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/turn/revert
         /// </summary>
-        private static void HandleTurnRevert(HttpListenerContext context)
+        private static void HandleTurnRevert(BridgeHttpContext context)
         {
             try
             {
@@ -1796,7 +2195,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Handle POST /api/turn/accept
         /// </summary>
-        private static void HandleTurnAccept(HttpListenerContext context)
+        private static void HandleTurnAccept(BridgeHttpContext context)
         {
             try
             {
@@ -1881,7 +2280,7 @@ namespace GladeAgenticAI.Bridge
         /// <summary>
         /// Read request body as string
         /// </summary>
-        private static string ReadRequestBody(HttpListenerRequest request)
+        private static string ReadRequestBody(BridgeHttpRequest request)
         {
             using (var reader = new StreamReader(request.InputStream, request.ContentEncoding))
             {
@@ -1907,7 +2306,7 @@ namespace GladeAgenticAI.Bridge
         /// Send JSON response. Serialization happens on the current thread; the blocking
         /// stream write + Close are offloaded to a background Task when the feature flag is on.
         /// </summary>
-        private static void SendJson(HttpListenerResponse response, object obj)
+        private static void SendJson(BridgeHttpResponse response, object obj)
         {
             // Serialize on the calling (main) thread — JsonUtility is not guaranteed thread-safe.
             string json = JsonUtility.ToJson(obj);
@@ -1924,7 +2323,7 @@ namespace GladeAgenticAI.Bridge
         /// Write a pre-built response body + close the HTTP response, optionally off the main thread.
         /// Captured variables are all primitives / byte[], safe for background use.
         /// </summary>
-        private static void WriteAndClose(HttpListenerResponse response, byte[] buffer)
+        private static void WriteAndClose(BridgeHttpResponse response, byte[] buffer)
         {
             if (OffloadSerializationEnabled)
             {
@@ -1932,28 +2331,17 @@ namespace GladeAgenticAI.Bridge
                 {
                     try
                     {
-                        response.OutputStream.Write(buffer, 0, buffer.Length);
+                        response.WriteAndClose(buffer);
                     }
                     catch (Exception e)
                     {
                         Debug.LogWarning($"[UnityBridge] Background response write failed: {e.Message}");
                     }
-                    finally
-                    {
-                        try { response.Close(); } catch { /* client may have disconnected */ }
-                    }
                 });
             }
             else
             {
-                try
-                {
-                    response.OutputStream.Write(buffer, 0, buffer.Length);
-                }
-                finally
-                {
-                    response.Close();
-                }
+                response.WriteAndClose(buffer);
             }
         }
 
@@ -1963,7 +2351,7 @@ namespace GladeAgenticAI.Bridge
         /// pre-2026-05-07 implementation a no-op in production (verified live: no
         /// "Updated referenceDemoAssets" log fired despite repeated POSTs).
         /// </summary>
-        private static void HandleSettings(HttpListenerContext context)
+        private static void HandleSettings(BridgeHttpContext context)
         {
             var response = context.Response;
             try
@@ -1998,17 +2386,13 @@ namespace GladeAgenticAI.Bridge
                     response.ContentType = "application/json";
                     response.ContentLength64 = buffer.Length;
                     response.StatusCode = 200;
-                    response.OutputStream.Write(buffer, 0, buffer.Length);
+                    WriteAndClose(response, buffer);
                 }
             }
             catch (Exception e)
             {
                 Debug.LogError($"[UnityBridge] Error handling settings: {e.Message}");
                 SendError(response, 500, $"Internal error: {e.Message}");
-            }
-            finally
-            {
-                response.Close();
             }
         }
 
@@ -2026,7 +2410,7 @@ namespace GladeAgenticAI.Bridge
         /// Send error response. Serialization stays on the calling thread; the write is
         /// offloaded when OffloadSerializationEnabled is true (see SendJson).
         /// </summary>
-        private static void SendError(HttpListenerResponse response, int statusCode, string message)
+        private static void SendError(BridgeHttpResponse response, int statusCode, string message)
         {
             var errorObj = new { error = message };
             string json = JsonUtility.ToJson(errorObj);
