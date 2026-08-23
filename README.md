@@ -1,5 +1,10 @@
 # GladeKit MCP
 
+> **Fork note:** The `fix/unity-bridge-reload` branch and
+> `v0.7.23-tellurian.2` tag contain a reload-safe Unity bridge maintained for
+> pinned use across Tigertycoon Unity projects. See
+> [UNITY-BRIDGE-RELOAD-FORK.md](UNITY-BRIDGE-RELOAD-FORK.md).
+
 Connect Cursor, Claude Code, Windsurf, Claude Desktop, and other AI clients directly to your Unity or Godot editor.
 
 **Unity:** 260+ tools, full Unity-aware system prompt, GLADE.md project context, script semantic search, skill calibration, free CC0 asset pipeline, cloud intelligence layer with RAG and cross-session memory.
