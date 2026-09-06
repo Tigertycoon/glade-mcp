@@ -66,6 +66,9 @@ namespace GladeAgenticAI.Bridge
         public string unityVersion;
         public string projectName;
         public string projectPath; // Absolute path to the Unity project root (parent of Assets/)
+        public string projectId; // Stable id from ProjectSettings/GladeKitBridgeSettings.json
+        public int bridgePort;
+        public bool projectBindingRequired;
         public bool isCompiling;
         public string error;
         // Bridge self-identification (added v0.4.0). Lets clients detect which

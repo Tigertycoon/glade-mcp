@@ -12,6 +12,8 @@ GladeKit's integration is wired correctly.
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from unittest.mock import patch
 
@@ -101,6 +103,22 @@ def test_health_endpoint_reflects_custom_path():
     assert resp.json()["mcpPath"] == "/my-endpoint"
 
 
+def test_health_endpoint_reports_target_without_requiring_unity(monkeypatch):
+    from starlette.testclient import TestClient
+
+    monkeypatch.setenv("GLADEKIT_EXPECTED_PROJECT_ID", "project-rpg")
+    monkeypatch.setenv("GLADEKIT_EXPECTED_PROJECT_PATH", r"C:\Projects\RPG")
+    monkeypatch.setenv("UNITY_BRIDGE_URL", "http://127.0.0.1:8771")
+    app = build_http_app()
+    with TestClient(app) as client:
+        data = client.get("/health").json()
+
+    assert data["status"] == "ok"
+    assert data["targetProjectId"] == "project-rpg"
+    assert data["targetProjectPath"] == r"C:\Projects\RPG"
+    assert data["unityBridgeUrl"] == "http://127.0.0.1:8771"
+
+
 # ── CLI parsing ───────────────────────────────────────────────────────────────
 
 
@@ -165,6 +183,40 @@ def test_cli_http_custom_host_port_path():
     assert kwargs["host"] == "0.0.0.0"
     assert kwargs["port"] == 9000
     assert kwargs["path"] == "/api/mcp"
+
+
+def test_cli_unity_project_loads_fail_closed_binding(tmp_path):
+    from gladekit_mcp import main
+
+    project = tmp_path / "RPG"
+    (project / "Assets").mkdir(parents=True)
+    (project / "ProjectSettings").mkdir()
+    (project / "UserSettings").mkdir()
+    (project / "ProjectSettings" / "GladeKitBridgeSettings.json").write_text(
+        json.dumps({"schemaVersion": 1, "projectId": "project-rpg"}), encoding="utf-8"
+    )
+    local_settings = project / "UserSettings" / "GladeKitBridge.local.json"
+    local_settings.write_text(
+        json.dumps({"schemaVersion": 1, "port": 8771, "accessToken": "secret-token"}), encoding="utf-8"
+    )
+
+    with (
+        patch.object(
+            sys,
+            "argv",
+            ["gladekit", "--unity-project", str(project), "--transport", "http", "--port", "8778"],
+        ),
+        patch.dict(os.environ, {}, clear=False),
+        patch("gladekit_mcp.server.run_http_server") as http,
+    ):
+        main()
+        assert os.environ["UNITY_BRIDGE_URL"] == "http://127.0.0.1:8771"
+        assert os.environ["GLADEKIT_EXPECTED_PROJECT_ID"] == "project-rpg"
+        assert os.environ["GLADEKIT_EXPECTED_PROJECT_PATH"] == str(project.resolve())
+        assert os.environ["GLADEKIT_BRIDGE_TOKEN_FILE"] == str(local_settings)
+        assert "GLADEKIT_BRIDGE_TOKEN" not in os.environ
+
+    assert http.call_args.kwargs["port"] == 8778
 
 
 def test_cli_rejects_unknown_transport():

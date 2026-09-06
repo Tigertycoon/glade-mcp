@@ -498,9 +498,17 @@ Endpoints:
 <details>
 <summary><strong>Environment Variables</strong></summary>
 
+For the multi-project development line, prefer `--unity-project <project-root>`
+over setting the binding variables manually. It loads the versioned project id
+and machine-local port/token files and pins engine selection to Unity.
+
 | Variable                               | Required | Description                                                                                             |
 | -------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------- |
 | `UNITY_BRIDGE_URL`                     | No       | Unity bridge URL (default: `http://localhost:8765`)                                                     |
+| `GLADEKIT_EXPECTED_PROJECT_ID`         | No       | Refuse a Unity bridge whose health response has a different project id                                  |
+| `GLADEKIT_EXPECTED_PROJECT_PATH`       | No       | Refuse a Unity bridge whose normalized project root differs                                              |
+| `GLADEKIT_BRIDGE_TOKEN_FILE`           | No       | Local JSON settings file containing `accessToken`; read fresh for every Unity request                    |
+| `GLADEKIT_BRIDGE_TOKEN`                | No       | Direct token override; prefer the token file so the secret stays out of launch arguments                 |
 | `OPENAI_API_KEY`                       | No       | Enables script semantic search via embeddings ([get one](https://platform.openai.com/api-keys))         |
 | `GLADEKIT_API_KEY`                     | No       | Enables RAG knowledge base, cross-session memory, convention extraction                                 |
 | `GLADEKIT_MCP_DISABLE_ASSET_PIPELINE`  | No       | Set to `1` to suppress `find_asset` / `import_asset` / `list_imported_assets` (curated-asset workflows) |

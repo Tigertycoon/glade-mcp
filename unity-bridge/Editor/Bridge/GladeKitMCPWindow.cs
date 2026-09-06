@@ -99,12 +99,13 @@ namespace GladeAgenticAI.Bridge
             EditorGUILayout.LabelField("Unity Bridge", EditorStyles.boldLabel);
 
             bool running = UnityBridgeServer.IsRunning;
+            UnityBridgeProjectBinding.Snapshot binding = UnityBridgeProjectBinding.Current;
 
             using (new EditorGUILayout.HorizontalScope())
             {
                 DrawStatusDot(running);
                 EditorGUILayout.LabelField(
-                    running ? "Running on localhost:8765" : "Not running",
+                    running ? $"Running on localhost:{binding.Port}" : "Not running",
                     GUILayout.Width(220));
 
                 if (running)
@@ -123,6 +124,8 @@ namespace GladeAgenticAI.Bridge
                         UnityBridgeServer.StartServer();
                 }
             }
+
+            EditorGUILayout.LabelField($"Project ID: {binding.ProjectId}", EditorStyles.miniLabel);
         }
 
         private void DrawClientStatus()

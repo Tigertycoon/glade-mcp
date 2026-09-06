@@ -17,9 +17,12 @@ def main() -> None:
     """Entry point for the gladekit-mcp / gladekit CLI command."""
     import argparse
     import asyncio
+    import os
     import sys
 
-    from .bridge import DEFAULT_BRIDGE_URL
+    # Do not import bridge.py before parsing/applying the project binding: its
+    # default URL is intentionally captured at import time.
+    default_bridge_url = os.environ.get("UNITY_BRIDGE_URL", "http://localhost:8765")
 
     parser = argparse.ArgumentParser(
         prog="gladekit",
@@ -27,8 +30,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--bridge-url",
-        default=DEFAULT_BRIDGE_URL,
-        help=f"Unity bridge URL (default: {DEFAULT_BRIDGE_URL})",
+        default=default_bridge_url,
+        help=f"Unity bridge URL (default: {default_bridge_url})",
+    )
+    parser.add_argument(
+        "--unity-project",
+        help=(
+            "Bind this MCP process to one Unity project root. Reads its GladeKit "
+            "project id, local bridge port, and token without requiring Unity to be open."
+        ),
     )
     parser.add_argument(
         "--transport",
@@ -67,6 +77,20 @@ def main() -> None:
     subparsers.add_parser("version", help="Show version and check for updates")
 
     args = parser.parse_args()
+
+    if args.unity_project:
+        from .project_binding import ProjectBindingConfigurationError, load_unity_project_binding
+
+        try:
+            binding = load_unity_project_binding(args.unity_project)
+        except ProjectBindingConfigurationError as exc:
+            parser.error(str(exc))
+        binding.apply_to_environment()
+        args.bridge_url = binding.bridge_url
+    else:
+        # Fixes the historical CLI behavior where --bridge-url was parsed but
+        # the MCP server continued using the import-time default.
+        os.environ["UNITY_BRIDGE_URL"] = args.bridge_url
 
     if args.command == "doctor":
         from .cli import run_doctor

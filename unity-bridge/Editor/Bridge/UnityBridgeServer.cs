@@ -19,7 +19,8 @@ namespace GladeAgenticAI.Bridge
 {
     /// <summary>
     /// HTTP server that exposes Unity tool execution and context gathering via REST API.
-    /// Runs on localhost:8765 and processes requests on Unity main thread.
+    /// Runs on a project-configured localhost port and processes requests on
+    /// the Unity main thread.
     /// </summary>
     [InitializeOnLoad]
     public static class UnityBridgeServer
@@ -32,10 +33,10 @@ namespace GladeAgenticAI.Bridge
         private static readonly object ActiveClientsLock = new object();
         private static readonly HashSet<TcpClient> ActiveClients = new HashSet<TcpClient>();
         private static DateTime _lastRequestTime = DateTime.MinValue;
-        private const int Port = 8765;
         private const int MaxHeaderBytes = 64 * 1024;
         private const int MaxRequestBodyBytes = 128 * 1024 * 1024;
-        private static readonly string BaseUrl = $"http://localhost:{Port}/";
+        internal static int Port => UnityBridgeProjectBinding.Current.Port;
+        private static string BaseUrl => UnityBridgeProjectBinding.Current.BaseUrl;
         private const int MaxStartAttempts = 8;
         private const double InitialStartDelaySeconds = 0.25;
         private const double MaxRetryDelaySeconds = 2.0;
@@ -827,7 +828,9 @@ namespace GladeAgenticAI.Bridge
                 response.AddHeader("Access-Control-Allow-Origin", origin);
                 response.AddHeader("Vary", "Origin");
                 response.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                response.AddHeader("Access-Control-Allow-Headers", "Content-Type");
+                response.AddHeader(
+                    "Access-Control-Allow-Headers",
+                    $"Content-Type, Authorization, {UnityBridgeProjectBinding.ProjectIdHeader}, {UnityBridgeProjectBinding.ProjectPathHeader}");
             }
 
             // Handle preflight OPTIONS request
@@ -838,11 +841,33 @@ namespace GladeAgenticAI.Bridge
                 return;
             }
 
+            string path = request.Url.AbsolutePath;
+
+            // Health is intentionally unauthenticated so a project-bound MCP
+            // host can distinguish "offline" from "wrong project" without
+            // gaining mutation access. Every other endpoint fails closed at
+            // this boundary before it can reach any endpoint or tool handler.
+            if (path != "/api/health")
+            {
+                UnityBridgeProjectBinding.Snapshot binding = UnityBridgeProjectBinding.Current;
+                string authorizationFailure = UnityBridgeProjectBinding.GetAuthorizationFailure(
+                    request.Headers[UnityBridgeProjectBinding.ProjectIdHeader],
+                    request.Headers[UnityBridgeProjectBinding.ProjectPathHeader],
+                    request.Headers["Authorization"],
+                    binding.ProjectId,
+                    binding.ProjectPath,
+                    binding.AccessToken);
+                if (authorizationFailure != null)
+                {
+                    BridgeDiagnostics.Warn("AccessControl", $"Denied {path}: {authorizationFailure}");
+                    SendError(response, 403, "Forbidden: project binding rejected");
+                    return;
+                }
+            }
+
             // Update last request time so the status window can show when a
             // client last communicated with Unity.
             _lastRequestTime = DateTime.Now;
-            
-            string path = request.Url.AbsolutePath;
 
             try
             {
@@ -939,12 +964,16 @@ namespace GladeAgenticAI.Bridge
         private static void HandleHealth(BridgeHttpContext context)
         {
             var (bridgeVersion, bridgeKind) = ReadBridgePackageInfo();
+            UnityBridgeProjectBinding.Snapshot binding = UnityBridgeProjectBinding.Current;
             var response = new HealthResponse
             {
                 status = "ok",
                 unityVersion = Application.unityVersion,
                 projectName = Application.productName,
-                projectPath = Path.GetFullPath(Path.Combine(Application.dataPath, "..")),
+                projectPath = binding.ProjectPath,
+                projectId = binding.ProjectId,
+                bridgePort = binding.Port,
+                projectBindingRequired = true,
                 isCompiling = EditorApplication.isCompiling,
                 bridgeVersion = bridgeVersion,
                 bridgeKind = bridgeKind,

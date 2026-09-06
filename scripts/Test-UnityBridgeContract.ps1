@@ -2,7 +2,8 @@
 param(
     [uri]$BaseUri = 'http://localhost:8765',
     [string]$ExpectedProjectPath,
-    [string]$ExpectedBridgeVersion = '0.7.23-tellurian.2',
+    [string]$ExpectedProjectId,
+    [string]$ExpectedBridgeVersion = '0.7.24-dev.0',
     [ValidateRange(1, 120)]
     [int]$TimeoutSec = 15
 )
@@ -28,6 +29,21 @@ function Assert-Equal {
     }
 }
 
+$expectedFullPath = $null
+if ($ExpectedProjectPath) {
+    $pathEndCharacters = [char[]]@('\', '/')
+    $expectedFullPath = [IO.Path]::GetFullPath($ExpectedProjectPath).TrimEnd($pathEndCharacters)
+
+    $localSettingsPath = Join-Path $expectedFullPath 'UserSettings\GladeKitBridge.local.json'
+    if (-not (Test-Path -LiteralPath $localSettingsPath -PathType Leaf)) {
+        throw "GladeKit local settings not found: $localSettingsPath"
+    }
+    $localSettings = Get-Content -LiteralPath $localSettingsPath -Raw | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey('BaseUri')) {
+        $BaseUri = [uri]("http://localhost:{0}" -f [int]$localSettings.port)
+    }
+}
+
 $health = Invoke-RestMethod `
     -Method Get `
     -Uri (Get-BridgeUri '/api/health') `
@@ -39,9 +55,7 @@ Assert-Equal `
     -Actual $health.bridgeVersion `
     -Expected $ExpectedBridgeVersion
 
-if ($ExpectedProjectPath) {
-    $pathEndCharacters = [char[]]@('\', '/')
-    $expectedFullPath = [IO.Path]::GetFullPath($ExpectedProjectPath).TrimEnd($pathEndCharacters)
+if ($expectedFullPath) {
     $actualFullPath = [IO.Path]::GetFullPath([string]$health.projectPath).TrimEnd($pathEndCharacters)
     Assert-Equal `
         -Name 'Unity project path' `
@@ -49,9 +63,37 @@ if ($ExpectedProjectPath) {
         -Expected $expectedFullPath
 }
 
+$bindingProjectId = if ($ExpectedProjectId) { $ExpectedProjectId } else { [string]$health.projectId }
+if (-not $bindingProjectId) {
+    throw 'Bridge health did not report a projectId.'
+}
+Assert-Equal -Name 'Project id' -Actual ([string]$health.projectId) -Expected $bindingProjectId
+Assert-Equal -Name 'Project binding required' -Actual ([bool]$health.projectBindingRequired) -Expected $true
+Assert-Equal -Name 'Bridge port' -Actual ([int]$health.bridgePort) -Expected $BaseUri.Port
+
+if (-not $expectedFullPath) {
+    $pathEndCharacters = [char[]]@('\', '/')
+    $expectedFullPath = [IO.Path]::GetFullPath([string]$health.projectPath).TrimEnd($pathEndCharacters)
+    $localSettingsPath = Join-Path $expectedFullPath 'UserSettings\GladeKitBridge.local.json'
+    if (-not (Test-Path -LiteralPath $localSettingsPath -PathType Leaf)) {
+        throw "GladeKit local settings not found: $localSettingsPath"
+    }
+    $localSettings = Get-Content -LiteralPath $localSettingsPath -Raw | ConvertFrom-Json
+}
+
+if (-not $localSettings.accessToken) {
+    throw "GladeKit access token missing from $localSettingsPath"
+}
+$bindingHeaders = @{
+    'X-GladeKit-Project-Id' = $bindingProjectId
+    'X-GladeKit-Project-Path' = $expectedFullPath
+    Authorization = 'Bearer {0}' -f [string]$localSettings.accessToken
+}
+
 $tools = Invoke-RestMethod `
     -Method Get `
     -Uri (Get-BridgeUri '/api/tools/list') `
+    -Headers $bindingHeaders `
     -TimeoutSec $TimeoutSec
 
 Assert-Equal -Name 'Tool-list success' -Actual ([bool]$tools.success) -Expected $true
@@ -67,6 +109,7 @@ $requestBody = @{
 $toolResult = Invoke-RestMethod `
     -Method Post `
     -Uri (Get-BridgeUri '/api/tools/execute') `
+    -Headers $bindingHeaders `
     -ContentType 'application/json' `
     -Body $requestBody `
     -TimeoutSec $TimeoutSec
@@ -95,6 +138,7 @@ $process = if ($listener) {
     UnityVersion = [string]$health.unityVersion
     ProjectName = [string]$health.projectName
     ProjectPath = [string]$health.projectPath
+    ProjectId = [string]$health.projectId
     ToolCount = @($tools.toolNames).Count
     ReadOnlyTool = 'get_input_system_info'
     ListenerPort = $BaseUri.Port

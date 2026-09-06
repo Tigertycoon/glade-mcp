@@ -3,9 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 from unittest.mock import patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_unity_project_binding_environment():
+    """Project binding is process-wide configuration; never leak it between tests."""
+    names = (
+        "GLADEKIT_EXPECTED_PROJECT_ID",
+        "GLADEKIT_EXPECTED_PROJECT_PATH",
+        "GLADEKIT_BRIDGE_TOKEN",
+        "GLADEKIT_BRIDGE_TOKEN_FILE",
+    )
+    previous = {name: os.environ.get(name) for name in names}
+    for name in names:
+        os.environ.pop(name, None)
+    yield
+    for name, value in previous.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 @pytest.fixture

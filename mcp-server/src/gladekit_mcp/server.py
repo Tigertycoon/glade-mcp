@@ -773,6 +773,9 @@ def build_http_app(
                 "version": __version__,
                 "transport": "http",
                 "mcpPath": path,
+                "targetProjectId": os.environ.get("GLADEKIT_EXPECTED_PROJECT_ID") or None,
+                "targetProjectPath": os.environ.get("GLADEKIT_EXPECTED_PROJECT_PATH") or None,
+                "unityBridgeUrl": os.environ.get("UNITY_BRIDGE_URL", "http://localhost:8765"),
             }
         )
 

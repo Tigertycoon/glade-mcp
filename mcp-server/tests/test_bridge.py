@@ -1,5 +1,6 @@
 """Tests for bridge error handling — no Unity instance required (HTTP is mocked)."""
 
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -127,3 +128,107 @@ async def test_execute_batch_success():
     assert len(results) == 2
     assert results[0]["success"] is True
     assert results[1]["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_bound_tool_sends_identity_path_and_token_headers():
+    health_response = MagicMock()
+    health_response.raise_for_status = MagicMock(return_value=None)
+    health_response.json = MagicMock(
+        return_value={
+            "status": "ok",
+            "projectId": "project-rpg",
+            "projectPath": r"C:\Projects\RPG",
+            "projectBindingRequired": True,
+        }
+    )
+    tool_response = MagicMock()
+    tool_response.raise_for_status = MagicMock(return_value=None)
+    tool_response.json = MagicMock(return_value={"success": True, "result": '{"success":true}'})
+    mock = _mock_client(get=health_response, post=tool_response)
+
+    binding = {
+        "GLADEKIT_EXPECTED_PROJECT_ID": "project-rpg",
+        "GLADEKIT_EXPECTED_PROJECT_PATH": r"C:\Projects\RPG",
+        "GLADEKIT_BRIDGE_TOKEN": "secret-token",
+    }
+    with patch.dict(os.environ, binding), patch("gladekit_mcp.bridge._get_client", return_value=mock):
+        result = await execute_tool("create_game_object", {"name": "Hero"})
+
+    assert __import__("json").loads(result)["success"] is True
+    headers = mock.post.await_args.kwargs["headers"]
+    assert headers["X-GladeKit-Project-Id"] == "project-rpg"
+    assert headers["X-GladeKit-Project-Path"] == r"C:\Projects\RPG"
+    assert headers["Authorization"] == "Bearer secret-token"
+
+
+@pytest.mark.asyncio
+async def test_bound_tool_refuses_wrong_project_before_post():
+    health_response = MagicMock()
+    health_response.raise_for_status = MagicMock(return_value=None)
+    health_response.json = MagicMock(
+        return_value={
+            "status": "ok",
+            "projectId": "project-space",
+            "projectPath": r"C:\Projects\Space",
+            "projectBindingRequired": True,
+        }
+    )
+    mock = _mock_client(get=health_response)
+
+    binding = {
+        "GLADEKIT_EXPECTED_PROJECT_ID": "project-rpg",
+        "GLADEKIT_EXPECTED_PROJECT_PATH": r"C:\Projects\RPG",
+        "GLADEKIT_BRIDGE_TOKEN": "secret-token",
+    }
+    with patch.dict(os.environ, binding), patch("gladekit_mcp.bridge._get_client", return_value=mock):
+        result = await execute_tool("create_game_object", {"name": "MustNotExist"})
+
+    data = __import__("json").loads(result)
+    assert data["success"] is False
+    assert data["message"].startswith("WRONG_PROJECT:")
+    mock.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bound_tool_reports_target_offline_without_post():
+    mock = _mock_client(get=httpx.ConnectError("Connection refused"))
+    binding = {
+        "GLADEKIT_EXPECTED_PROJECT_ID": "project-rpg",
+        "GLADEKIT_EXPECTED_PROJECT_PATH": r"C:\Projects\RPG",
+        "GLADEKIT_BRIDGE_TOKEN": "secret-token",
+    }
+    with patch.dict(os.environ, binding), patch("gladekit_mcp.bridge._get_client", return_value=mock):
+        result = await execute_tool("create_game_object", {"name": "MustNotExist"})
+
+    data = __import__("json").loads(result)
+    assert data["success"] is False
+    assert data["message"].startswith("TARGET_PROJECT_OFFLINE:")
+    mock.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bound_tool_refuses_legacy_unenforced_bridge():
+    health_response = MagicMock()
+    health_response.raise_for_status = MagicMock(return_value=None)
+    health_response.json = MagicMock(
+        return_value={
+            "status": "ok",
+            "projectId": "project-rpg",
+            "projectPath": r"C:\Projects\RPG",
+        }
+    )
+    mock = _mock_client(get=health_response)
+    binding = {
+        "GLADEKIT_EXPECTED_PROJECT_ID": "project-rpg",
+        "GLADEKIT_EXPECTED_PROJECT_PATH": r"C:\Projects\RPG",
+        "GLADEKIT_BRIDGE_TOKEN": "secret-token",
+    }
+
+    with patch.dict(os.environ, binding), patch("gladekit_mcp.bridge._get_client", return_value=mock):
+        result = await execute_tool("create_game_object", {"name": "MustNotExist"})
+
+    data = __import__("json").loads(result)
+    assert data["success"] is False
+    assert data["message"].startswith("UNSAFE_BRIDGE:")
+    mock.post.assert_not_awaited()

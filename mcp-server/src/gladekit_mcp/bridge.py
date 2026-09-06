@@ -7,14 +7,18 @@ Bridge clients for the GladeKit editor bridges. Dual-protocol:
   Godot    — WebSocket client for the Godot bridge server (localhost:8766)
              ws://...:8766/ with endpoint envelope {id, endpoint, toolName, arguments}
 
-Unity is the legacy path and stays byte-identical for backward compatibility.
-Godot was added in v0.3.0 of the Godot bridge.
+Unity supports an optional fail-closed project binding. Godot was added in
+v0.3.0 of the Godot bridge.
 Engine selection happens at the registry layer via a one-shot health probe;
 the bridge module itself exposes parallel `_unity` / `_godot` namespaces and
 a thin dispatcher routes based on the detected bridge kind.
 
 Environment overrides:
   UNITY_BRIDGE_URL              — base HTTP URL for the Unity bridge
+  GLADEKIT_EXPECTED_PROJECT_ID  — stable Unity project id to require
+  GLADEKIT_EXPECTED_PROJECT_PATH — exact Unity project root to require
+  GLADEKIT_BRIDGE_TOKEN         — direct bridge bearer token
+  GLADEKIT_BRIDGE_TOKEN_FILE    — local JSON file containing accessToken
   GODOT_BRIDGE_URL              — base WS URL for the Godot bridge
   GLADEKIT_MCP_FORCE_ENGINE     — skip probe, force 'unity' or 'godot'
 """
@@ -22,7 +26,9 @@ Environment overrides:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import ntpath
 import os
 import uuid
 from typing import Any, Optional
@@ -75,6 +81,83 @@ class GodotBridgeTimeoutError(GodotBridgeError):
 _client: Optional[httpx.AsyncClient] = None
 
 
+def _binding_is_configured() -> bool:
+    return bool(
+        os.environ.get("GLADEKIT_EXPECTED_PROJECT_ID", "").strip()
+        or os.environ.get("GLADEKIT_EXPECTED_PROJECT_PATH", "").strip()
+    )
+
+
+def _read_bridge_token() -> str:
+    direct = os.environ.get("GLADEKIT_BRIDGE_TOKEN", "").strip()
+    if direct:
+        return direct
+
+    token_file = os.environ.get("GLADEKIT_BRIDGE_TOKEN_FILE", "").strip()
+    if not token_file:
+        return ""
+    try:
+        with open(token_file, encoding="utf-8") as stream:
+            raw = json.load(stream)
+    except (OSError, json.JSONDecodeError):
+        return ""
+    token = raw.get("accessToken") if isinstance(raw, dict) else None
+    return token.strip() if isinstance(token, str) else ""
+
+
+def _unity_headers(*, content_type: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if content_type:
+        headers["Content-Type"] = "application/json"
+
+    project_id = os.environ.get("GLADEKIT_EXPECTED_PROJECT_ID", "").strip()
+    project_path = os.environ.get("GLADEKIT_EXPECTED_PROJECT_PATH", "").strip()
+    token = _read_bridge_token()
+    if project_id:
+        headers["X-GladeKit-Project-Id"] = project_id
+    if project_path:
+        headers["X-GladeKit-Project-Path"] = project_path
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _normalize_project_path(path: str) -> str:
+    value = path.strip()
+    # ntpath makes Windows paths compare correctly even when tests or the MCP
+    # host run from a non-Windows environment.
+    if len(value) >= 2 and value[1] == ":":
+        return ntpath.normcase(ntpath.normpath(value))
+    return os.path.normcase(os.path.normpath(os.path.abspath(value)))
+
+
+def _validate_health_identity(health: dict) -> None:
+    expected_id = os.environ.get("GLADEKIT_EXPECTED_PROJECT_ID", "").strip()
+    expected_path = os.environ.get("GLADEKIT_EXPECTED_PROJECT_PATH", "").strip()
+
+    if _binding_is_configured() and health.get("projectBindingRequired") is not True:
+        raise UnityBridgeError(
+            "UNSAFE_BRIDGE: target does not advertise enforced project binding; refusing all Unity operations"
+        )
+
+    if expected_id:
+        actual_id = str(health.get("projectId") or "").strip()
+        if not actual_id or not hmac.compare_digest(actual_id.lower(), expected_id.lower()):
+            raise UnityBridgeError(
+                f"WRONG_PROJECT: expected project id {expected_id}, bridge reported {actual_id or '<missing>'}"
+            )
+
+    if expected_path:
+        actual_path = str(health.get("projectPath") or "").strip()
+        if not actual_path or _normalize_project_path(actual_path) != _normalize_project_path(expected_path):
+            raise UnityBridgeError(
+                f"WRONG_PROJECT: expected project path {expected_path}, bridge reported {actual_path or '<missing>'}"
+            )
+
+    if _binding_is_configured() and not _read_bridge_token():
+        raise UnityBridgeError("PROJECT_BINDING_CONFIG_ERROR: access token is missing or unreadable")
+
+
 def _get_client() -> httpx.AsyncClient:
     global _client
     if _client is None:
@@ -101,9 +184,21 @@ async def check_health(bridge_url: str = DEFAULT_BRIDGE_URL) -> dict:
     try:
         resp = await _get_client().get(url, timeout=5.0)
         resp.raise_for_status()
-        return resp.json()
+        health = resp.json()
+        if not isinstance(health, dict):
+            raise ValueError("health response was not a JSON object")
+        _validate_health_identity(health)
+        return health
+    except UnityBridgeError:
+        raise
     except Exception as exc:
-        raise UnityBridgeError(f"Unity bridge not reachable at {bridge_url}: {exc}") from exc
+        prefix = "TARGET_PROJECT_OFFLINE: " if _binding_is_configured() else ""
+        raise UnityBridgeError(f"{prefix}Unity bridge not reachable at {bridge_url}: {exc}") from exc
+
+
+async def _verify_bound_project(bridge_url: str) -> None:
+    if _binding_is_configured():
+        await check_health(bridge_url)
 
 
 async def is_available(bridge_url: str = DEFAULT_BRIDGE_URL) -> bool:
@@ -135,13 +230,17 @@ async def execute_tool(
     body = {"toolName": tool_name, "arguments": json.dumps(arguments)}
 
     try:
+        await _verify_bound_project(bridge_url)
         resp = await _get_client().post(
             url,
             json=body,
             timeout=timeout,
-            headers={"Content-Type": "application/json"},
+            headers=_unity_headers(content_type=True),
         )
+        resp.raise_for_status()
         data = resp.json()
+    except UnityBridgeError as exc:
+        return json.dumps({"success": False, "message": str(exc)})
     except httpx.HTTPStatusError as exc:
         return json.dumps(
             {
@@ -199,13 +298,17 @@ async def execute_batch(
     }
 
     try:
+        await _verify_bound_project(bridge_url)
         resp = await _get_client().post(
             url,
             json=body,
             timeout=timeout,
-            headers={"Content-Type": "application/json"},
+            headers=_unity_headers(content_type=True),
         )
+        resp.raise_for_status()
         data = resp.json()
+    except UnityBridgeError as exc:
+        return [{"toolName": "batch", "success": False, "error": str(exc)}]
     except Exception as exc:
         return [{"toolName": "batch", "success": False, "error": f"Unity bridge error: {exc}"}]
 
@@ -235,13 +338,17 @@ async def gather_scene_context(bridge_url: str = DEFAULT_BRIDGE_URL) -> dict:
     url = f"{bridge_url}/api/context/gather"
 
     try:
+        await _verify_bound_project(bridge_url)
         resp = await _get_client().post(
             url,
             json={},
             timeout=CONTEXT_GATHER_TIMEOUT,
-            headers={"Content-Type": "application/json"},
+            headers=_unity_headers(content_type=True),
         )
+        resp.raise_for_status()
         outer = resp.json()
+    except UnityBridgeError:
+        raise
     except Exception as exc:
         raise UnityBridgeError(f"Could not gather scene context: {exc}") from exc
 
@@ -276,7 +383,8 @@ async def _wait_for_compilation(
     saw_compiling = False
     while elapsed < timeout_seconds:
         try:
-            resp = await _get_client().get(url, timeout=5.0)
+            resp = await _get_client().get(url, timeout=5.0, headers=_unity_headers())
+            resp.raise_for_status()
             status = resp.json()
             is_compiling = status.get("isCompiling", False)
             current_count = status.get("compilationCount", -1)

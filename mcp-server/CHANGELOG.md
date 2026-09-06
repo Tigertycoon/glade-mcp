@@ -4,6 +4,21 @@ All notable changes to `gladekit-mcp` are documented here. Format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- **Fail-closed multi-project Unity binding.** `--unity-project <root>` loads a
+  stable project id plus machine-local port/token settings, pins the MCP host
+  to that Unity project, and keeps the HTTP MCP endpoint available while the
+  editor is closed. Bound tool calls validate health identity before dispatch
+  and send project id, canonical path, and bearer token headers on every Unity
+  request.
+
+### Fixed
+
+- **`--bridge-url` now configures the MCP server process.** The argument was
+  previously parsed for server mode but the bridge module had already captured
+  its default URL, so non-default Unity ports were silently ignored.
+
 ## [0.7.23] - 2026-08-11
 
 ### Added

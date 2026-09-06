@@ -95,5 +95,52 @@ namespace GladeAgenticAI.Tests
             // A malicious page served from another local port is still hostile.
             Assert.IsFalse(UnityBridgeServer.IsOriginAllowed("http://localhost:31337"));
         }
+
+        // ── Project binding ────────────────────────────────────────────────
+
+        [Test]
+        public void ProjectBinding_AllowsExactIdentityPathAndToken()
+        {
+            string failure = UnityBridgeProjectBinding.GetAuthorizationFailure(
+                "70e6074f-9012-4353-8cb1-11f3203f08f0",
+                @"C:\Projects\RPG\",
+                "Bearer secret-token",
+                "70e6074f-9012-4353-8cb1-11f3203f08f0",
+                @"C:\Projects\RPG",
+                "secret-token");
+
+            Assert.IsNull(failure);
+        }
+
+        [TestCase("wrong-id", @"C:\Projects\RPG", "Bearer secret-token", "project id mismatch")]
+        [TestCase("70e6074f-9012-4353-8cb1-11f3203f08f0", @"C:\Projects\Space", "Bearer secret-token", "project path mismatch")]
+        [TestCase("70e6074f-9012-4353-8cb1-11f3203f08f0", @"C:\Projects\RPG", "Bearer wrong-token", "access token mismatch")]
+        [TestCase("70e6074f-9012-4353-8cb1-11f3203f08f0", @"C:\Projects\RPG", null, "missing bearer token")]
+        public void ProjectBinding_RejectsAnyMismatch(
+            string projectId,
+            string projectPath,
+            string authorization,
+            string expectedFailure)
+        {
+            string failure = UnityBridgeProjectBinding.GetAuthorizationFailure(
+                projectId,
+                projectPath,
+                authorization,
+                "70e6074f-9012-4353-8cb1-11f3203f08f0",
+                @"C:\Projects\RPG",
+                "secret-token");
+
+            Assert.AreEqual(expectedFailure, failure);
+        }
+
+        [TestCase(1023, false)]
+        [TestCase(1024, true)]
+        [TestCase(8765, true)]
+        [TestCase(65535, true)]
+        [TestCase(65536, false)]
+        public void ProjectBinding_ValidatesPortRange(int port, bool expected)
+        {
+            Assert.AreEqual(expected, UnityBridgeProjectBinding.IsValidPort(port));
+        }
     }
 }
