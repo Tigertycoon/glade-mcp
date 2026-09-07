@@ -70,6 +70,8 @@ namespace GladeAgenticAI.Bridge
         public int bridgePort;
         public bool projectBindingRequired;
         public bool isCompiling;
+        public string editorState; // Last main-thread snapshot: ready, compiling, importing.
+        public int compilationCount; // Persists across managed domain reloads.
         public string error;
         // Bridge self-identification (added v0.4.0). Lets clients detect which
         // bridge variant is installed and warn on stale versions without

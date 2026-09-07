@@ -3,7 +3,7 @@ param(
     [uri]$BaseUri = 'http://localhost:8765',
     [string]$ExpectedProjectPath,
     [string]$ExpectedProjectId,
-    [string]$ExpectedBridgeVersion = '0.7.24-dev.0',
+    [string]$ExpectedBridgeVersion = '0.7.24-dev.1',
     [ValidateRange(1, 120)]
     [int]$TimeoutSec = 15
 )

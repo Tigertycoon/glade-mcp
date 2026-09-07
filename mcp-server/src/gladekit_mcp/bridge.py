@@ -42,6 +42,11 @@ TOOL_EXECUTE_TIMEOUT = 30.0
 CONTEXT_GATHER_TIMEOUT = 20.0
 COMPILATION_WAIT_TIMEOUT = 90.0
 COMPILATION_POLL_INTERVAL = 1.5
+UNITY_RECOVERY_GUIDANCE = (
+    "Keep Unity open. Use wait_for_unity to wait for this project's reload/import to finish. "
+    "Do not kill or restart Unity to recover the bridge without explicit user authorization. "
+    "Filesystem work can continue while Unity is busy."
+)
 
 # Godot bridge timeouts. Health and tools/list answer on the bridge's
 # worker thread (sub-10ms p99). tools/execute hits the main thread —
@@ -191,14 +196,67 @@ async def check_health(bridge_url: str = DEFAULT_BRIDGE_URL) -> dict:
         return health
     except UnityBridgeError:
         raise
+    except httpx.TimeoutException as exc:
+        raise UnityBridgeError(
+            f"TARGET_PROJECT_BUSY: Unity bridge at {bridge_url} did not answer in time; "
+            f"this does not establish that the editor is closed. {UNITY_RECOVERY_GUIDANCE}"
+        ) from exc
     except Exception as exc:
-        prefix = "TARGET_PROJECT_OFFLINE: " if _binding_is_configured() else ""
-        raise UnityBridgeError(f"{prefix}Unity bridge not reachable at {bridge_url}: {exc}") from exc
+        prefix = "TARGET_PROJECT_UNAVAILABLE: " if _binding_is_configured() else ""
+        raise UnityBridgeError(
+            f"{prefix}Unity bridge not reachable at {bridge_url}: {exc}. "
+            f"The editor may be closed or reloading. {UNITY_RECOVERY_GUIDANCE}"
+        ) from exc
+
+
+def _require_unity_ready(health: dict) -> None:
+    if (health.get("isCompiling") or health.get("editorState") in {"compiling", "importing"}
+            or health.get("mainThreadStalledMsec", 0) >= 2000):
+        raise UnityBridgeError(f"TARGET_PROJECT_BUSY: Unity's main thread is busy. {UNITY_RECOVERY_GUIDANCE}")
+
+
+def _unity_failure(message: str) -> dict:
+    return {
+        "success": False,
+        "message": message,
+        "restartAllowed": False,
+        "retryAfterSeconds": 2,
+    }
+
+
+async def wait_for_unity(
+    bridge_url: str = DEFAULT_BRIDGE_URL, timeout_seconds: float = 30.0,
+) -> dict:
+    """Read-only, identity-checked recovery wait, with a real wall-clock budget.
+
+    Never sends a mutation, switches projects, or starts/stops an editor.
+    A caller can repeat bounded waits during a long import.
+    """
+    budget = min(60.0, max(0.01, float(timeout_seconds)))
+    deadline = asyncio.get_running_loop().time() + budget
+    last_error = f"TARGET_PROJECT_UNAVAILABLE: No successful probe yet. {UNITY_RECOVERY_GUIDANCE}"
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return _unity_failure(last_error)
+        try:
+            async with asyncio.timeout(remaining):
+                health = await check_health(bridge_url)
+            _require_unity_ready(health)
+            return {"success": True, "state": "READY", "projectId": health.get("projectId"),
+                    "projectPath": health.get("projectPath"), "restartAllowed": False}
+        except UnityBridgeError as exc:
+            last_error = str(exc)
+            if last_error.startswith(("WRONG_PROJECT:", "UNSAFE_BRIDGE:")):
+                return _unity_failure(last_error)
+        except TimeoutError:
+            return _unity_failure(f"TARGET_PROJECT_BUSY: Health probe exceeded the wait budget. {UNITY_RECOVERY_GUIDANCE}")
+        await asyncio.sleep(min(2.0, max(0.0, deadline - asyncio.get_running_loop().time())))
 
 
 async def _verify_bound_project(bridge_url: str) -> None:
     if _binding_is_configured():
-        await check_health(bridge_url)
+        _require_unity_ready(await check_health(bridge_url))
 
 
 async def is_available(bridge_url: str = DEFAULT_BRIDGE_URL) -> bool:
@@ -240,7 +298,7 @@ async def execute_tool(
         resp.raise_for_status()
         data = resp.json()
     except UnityBridgeError as exc:
-        return json.dumps({"success": False, "message": str(exc)})
+        return json.dumps(_unity_failure(str(exc)))
     except httpx.HTTPStatusError as exc:
         return json.dumps(
             {
@@ -250,7 +308,11 @@ async def execute_tool(
         )
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
-        return json.dumps({"success": False, "message": f"Unity bridge error for {tool_name}: {detail}"})
+        return json.dumps({
+            **_unity_failure(f"Unity bridge error for {tool_name}: {detail}. {UNITY_RECOVERY_GUIDANCE}"),
+            "outcomeUnknown": True,
+            "nextAction": "Wait, then inspect the target before retrying. The operation may already have executed.",
+        })
 
     if not data.get("success"):
         return json.dumps(
@@ -263,7 +325,11 @@ async def execute_tool(
     # Some tools trigger C# compilation (e.g. create_script). Wait for it.
     if wait_for_compilation and data.get("requiresCompilation"):
         baseline_count = data.get("compilationCount", -1)
-        await _wait_for_compilation(bridge_url, baseline_count=baseline_count)
+        try:
+            await _wait_for_compilation(bridge_url, baseline_count=baseline_count)
+        except UnityBridgeError as exc:
+            return json.dumps({**_unity_failure(str(exc)), "operationApplied": True,
+                               "compilationPending": True, "toolResult": data.get("result")})
 
     result_str = data.get("result")
     if result_str is None:
@@ -308,9 +374,10 @@ async def execute_batch(
         resp.raise_for_status()
         data = resp.json()
     except UnityBridgeError as exc:
-        return [{"toolName": "batch", "success": False, "error": str(exc)}]
+        return [{"toolName": "batch", **_unity_failure(str(exc)), "error": str(exc)}]
     except Exception as exc:
-        return [{"toolName": "batch", "success": False, "error": f"Unity bridge error: {exc}"}]
+        return [{"toolName": "batch", **_unity_failure(f"Unity bridge error: {exc}. {UNITY_RECOVERY_GUIDANCE}"),
+                 "error": f"Unity bridge error: {exc}", "outcomeUnknown": True}]
 
     if not data.get("success"):
         return [{"toolName": "batch", "success": False, "error": data.get("error", "Batch execution failed")}]
@@ -320,7 +387,10 @@ async def execute_batch(
     # Check if any tool requires compilation and wait once at the end
     any_compilation = any(r.get("requiresCompilation") for r in results)
     if any_compilation:
-        await _wait_for_compilation(bridge_url)
+        try:
+            await _wait_for_compilation(bridge_url)
+        except UnityBridgeError as exc:
+            results.append({"toolName": "compilation", **_unity_failure(str(exc)), "operationApplied": True})
 
     return results
 
@@ -379,11 +449,13 @@ async def _wait_for_compilation(
     new compilation has actually completed.
     """
     url = f"{bridge_url}/api/compilation/status"
-    elapsed = 0.0
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
     saw_compiling = False
-    while elapsed < timeout_seconds:
+    while asyncio.get_running_loop().time() < deadline:
         try:
-            resp = await _get_client().get(url, timeout=5.0, headers=_unity_headers())
+            remaining = deadline - asyncio.get_running_loop().time()
+            async with asyncio.timeout(max(0.001, remaining)):
+                resp = await _get_client().get(url, timeout=min(5.0, max(0.001, remaining)), headers=_unity_headers())
             resp.raise_for_status()
             status = resp.json()
             is_compiling = status.get("isCompiling", False)
@@ -393,17 +465,24 @@ async def _wait_for_compilation(
                 saw_compiling = True
 
             # If we have a baseline count, wait for it to increment
-            if baseline_count >= 0 and current_count > baseline_count:
+            if baseline_count >= 0 and current_count > baseline_count and not is_compiling:
                 return  # A new compilation completed
 
             # Fallback: if we saw compiling start, wait for it to finish
             if saw_compiling and not is_compiling:
                 return
 
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 403:
+                raise UnityBridgeError("UNSAFE_BRIDGE: Project binding rejected while waiting for compilation") from exc
+        except UnityBridgeError:
+            raise
         except Exception:
             pass
-        await asyncio.sleep(COMPILATION_POLL_INTERVAL)
-        elapsed += COMPILATION_POLL_INTERVAL
+        await asyncio.sleep(min(COMPILATION_POLL_INTERVAL, max(0.0, deadline - asyncio.get_running_loop().time())))
+    raise UnityBridgeError(
+        f"COMPILATION_PENDING: Completion was not observed within {timeout_seconds:g}s. {UNITY_RECOVERY_GUIDANCE}"
+    )
 
 
 # ════════════════════════════════════════════════════════════════════════════

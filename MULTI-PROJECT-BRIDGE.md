@@ -56,7 +56,10 @@ available and reports the configured target without exposing credentials.
 Unity operations then have four explicit outcomes:
 
 - `READY`: matching authenticated bridge is available.
-- `TARGET_PROJECT_OFFLINE`: the assigned Unity editor is closed.
+- `TARGET_PROJECT_BUSY`: the editor reports compilation/import, its main-thread
+  heartbeat is stale, or a status request timed out. Keep the editor open.
+- `TARGET_PROJECT_UNAVAILABLE`: no responding target bridge; it may be closed
+  **or reloading**. A socket failure alone does not prove which.
 - `WRONG_PROJECT`: the listener belongs to another project.
 - `UNSAFE_BRIDGE` or HTTP 403: the bridge does not enforce the binding or
   rejected the credentials.
@@ -83,6 +86,37 @@ can still perform filesystem, Git, and closed-editor test work if the local MCP
 host is unavailable. A running project host still refuses Unity operations
 while its target editor is closed.
 
+## Reload recovery (0.7.24-dev.1)
+
+Windows Unity Mono creates inheritable socket handles. Compiler/import child
+processes can retain the old listener after `StopServer`, preventing the next
+managed domain from binding until the child exits. The bridge now clears handle
+inheritance before listening and on accepted connections. Address reuse remains
+disabled; this does not allow another editor to take over an occupied port.
+
+`GET /api/health` answers on a worker using a main-thread-built snapshot. It
+reports `editorState` and `mainThreadStalledMsec` without queuing behind imports.
+Compilation counts persist in Unity SessionState across managed-domain reloads.
+Compilation waits use elapsed wall time, including failed network calls, and
+report `COMPILATION_PENDING` if completion was not observed instead of claiming
+success after the deadline.
+
+The MCP `wait_for_unity` tool polls only the bound target for up to 60 seconds
+per call. Repeat it during longer imports. Do not kill/restart Unity in response
+to bridge timeouts without explicit user authorization. A lost mutation response
+has an unknown outcome: wait and inspect the target before considering a retry.
+No mutation is automatically replayed.
+
+Existing inherited handles cannot be retroactively removed by loading new code.
+During migration from an already wedged bridge, choose a free project-local
+bridge port and restart only that project's MCP host. This avoids closing the
+editor or terminating its workers.
+
+`scripts/Probe-UnityMonoSocket.cs` reproduces the inherited-port failure and tests
+the production socket fix with the affected Unity installation's Mono runtime.
+`scripts/Test-UnityBridgeCompile.ps1` compiles the fork using a project's existing
+compiler response file and writes its output only to a temporary directory.
+
 After every project has its scoped entry, disable the old global shared
 `gladekit-unity` endpoint. Leaving it enabled would retain an ambiguous route.
 
@@ -95,7 +129,7 @@ After every project has its scoped entry, disable the old global shared
 5. Point each host at the other project's bridge and prove the request is
    rejected before tool dispatch.
 6. Repeat after three managed-domain reloads in both editors.
-7. Close one editor and prove its MCP host reports `TARGET_PROJECT_OFFLINE`
+7. Close one editor and prove its MCP host reports `TARGET_PROJECT_UNAVAILABLE`
    while the other project continues normally.
 8. Run a Unity batch-mode test with the interactive editor closed and verify it
    does not claim the bridge port.

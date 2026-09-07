@@ -203,7 +203,7 @@ async def test_bound_tool_reports_target_offline_without_post():
 
     data = __import__("json").loads(result)
     assert data["success"] is False
-    assert data["message"].startswith("TARGET_PROJECT_OFFLINE:")
+    assert data["message"].startswith("TARGET_PROJECT_UNAVAILABLE:")
     mock.post.assert_not_awaited()
 
 

@@ -53,6 +53,10 @@ namespace GladeAgenticAI.Bridge
         // logMessageReceivedThreaded itself, so we no longer hook it here.
         private const double ConnectionTimeoutSeconds = 10.0; // Consider disconnected if no request in 10 seconds
         private static int _compilationCount = 0;
+        private const string CompilationCountKey = "GladeKit.Bridge.CompilationCount";
+        private static HealthResponse _healthSnapshot;
+        private static volatile string _healthJson;
+        private static long _lastEditorTick;
 
         // Tool call tracking (exposed to GladeKitMCPWindow)
         private static int _toolCallCount = 0;
@@ -215,6 +219,7 @@ namespace GladeAgenticAI.Bridge
             if (!CanOwnServer())
                 return;
 
+            _compilationCount = SessionState.GetInt(CompilationCountKey, 0);
             EditorApplication.update += ProcessRequests;
             CompilationPipeline.compilationFinished -= OnCompilationFinished;
             CompilationPipeline.compilationFinished += OnCompilationFinished;
@@ -236,6 +241,7 @@ namespace GladeAgenticAI.Bridge
         private static void OnCompilationFinished(object obj)
         {
             _compilationCount++;
+            SessionState.SetInt(CompilationCountKey, _compilationCount);
         }
 
         /// <summary>
@@ -294,8 +300,10 @@ namespace GladeAgenticAI.Bridge
 
                 try
                 {
+                    RefreshHealthSnapshot();
                     listener = new TcpListener(IPAddress.IPv6Any, Port);
                     listener.Server.DualMode = true;
+                    BridgeSocketLifecycle.PreventInheritance(listener.Server);
                     listener.Start();
                     _listener = listener;
                     _isRunning = true;
@@ -450,6 +458,8 @@ namespace GladeAgenticAI.Bridge
                     }
                     client.ReceiveTimeout = 10000;
                     client.SendTimeout = 10000;
+                    try { BridgeSocketLifecycle.PreventInheritance(client.Client); }
+                    catch { client.Close(); throw; }
                     RegisterActiveClient(client);
                     TcpClient acceptedClient = client;
                     ThreadPool.QueueUserWorkItem(_ => ReadAndQueueRequest(listener, acceptedClient));
@@ -514,7 +524,9 @@ namespace GladeAgenticAI.Bridge
                 if (!Uri.TryCreate(target, UriKind.Absolute, out url))
                 {
                     if (!target.StartsWith("/", StringComparison.Ordinal)) target = "/" + target;
-                    url = new Uri($"http://localhost:{Port}{target}");
+                    // The binding's Port getter accesses Application.dataPath.
+                    // Read the listener endpoint here instead: this is a worker.
+                    url = new Uri($"http://localhost:{((IPEndPoint)owner.LocalEndpoint).Port}{target}");
                 }
 
                 var request = new BridgeHttpRequest
@@ -526,6 +538,21 @@ namespace GladeAgenticAI.Bridge
                 var context = new BridgeHttpContext(request, new BridgeHttpResponse(client));
                 if (!_isRunning || !ReferenceEquals(_listener, owner))
                 { context.Response.Abort(); return; }
+                if (request.HttpMethod == "GET" && request.Url.AbsolutePath == "/api/health")
+                {
+                    if (!IsHostAllowed(headers["Host"]) || !IsOriginAllowed(headers["Origin"]))
+                    { SendProtocolError(client, 403, "Forbidden: host or origin not allowed"); return; }
+                    string origin = headers["Origin"];
+                    if (!string.IsNullOrEmpty(origin))
+                    {
+                        context.Response.AddHeader("Access-Control-Allow-Origin", origin);
+                        context.Response.AddHeader("Vary", "Origin");
+                    }
+                    // No Unity APIs or main-thread queue for liveness. The
+                    // immutable JSON snapshot was built on the editor thread.
+                    HandleHealth(context);
+                    return;
+                }
                 lock (_requestQueue) { _requestQueue.Enqueue(context); }
             }
             catch (Exception) { CloseClient(client); }
@@ -648,6 +675,7 @@ namespace GladeAgenticAI.Bridge
             if (!_isRunning)
                 return;
 
+            RefreshHealthSnapshot();
             List<BridgeHttpContext> toProcess = null;
             lock (_requestQueue)
             {
@@ -963,6 +991,27 @@ namespace GladeAgenticAI.Bridge
         /// </summary>
         private static void HandleHealth(BridgeHttpContext context)
         {
+            string json = _healthJson;
+            long lastTick = Interlocked.Read(ref _lastEditorTick);
+            long stalledMs = Math.Max(0, (System.Diagnostics.Stopwatch.GetTimestamp() - lastTick)
+                * 1000 / System.Diagnostics.Stopwatch.Frequency);
+            string body = json.Substring(0, json.Length - 1)
+                + ",\"mainThreadStalledMsec\":" + stalledMs.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}";
+            context.Response.ContentType = "application/json";
+            context.Response.WriteAndClose(Encoding.UTF8.GetBytes(body));
+        }
+
+        // Called only on the main thread, never from the HTTP worker.
+        private static void RefreshHealthSnapshot()
+        {
+            Interlocked.Exchange(ref _lastEditorTick, System.Diagnostics.Stopwatch.GetTimestamp());
+            bool compiling = EditorApplication.isCompiling;
+            string editorState = compiling ? "compiling" : EditorApplication.isUpdating ? "importing" : "ready";
+            bool assetPipelineEnabled = AssetPipelineGuard.IsEnabled;
+            if (_healthSnapshot != null && _healthSnapshot.editorState == editorState &&
+                _healthSnapshot.compilationCount == _compilationCount &&
+                _healthSnapshot.assetPipelineEnabled == assetPipelineEnabled && _healthSnapshot.bridgePort == Port)
+                return;
             var (bridgeVersion, bridgeKind) = ReadBridgePackageInfo();
             UnityBridgeProjectBinding.Snapshot binding = UnityBridgeProjectBinding.Current;
             var response = new HealthResponse
@@ -974,13 +1023,16 @@ namespace GladeAgenticAI.Bridge
                 projectId = binding.ProjectId,
                 bridgePort = binding.Port,
                 projectBindingRequired = true,
-                isCompiling = EditorApplication.isCompiling,
+                isCompiling = compiling,
+                editorState = editorState,
+                compilationCount = _compilationCount,
                 bridgeVersion = bridgeVersion,
                 bridgeKind = bridgeKind,
-                assetPipelineEnabled = AssetPipelineGuard.IsEnabled
+                assetPipelineEnabled = assetPipelineEnabled
             };
 
-            SendJson(context.Response, response);
+            _healthSnapshot = response;
+            _healthJson = JsonUtility.ToJson(response);
         }
 
         // Cached so /api/health doesn't hit disk on every poll.
@@ -1001,6 +1053,14 @@ namespace GladeAgenticAI.Bridge
 
             try
             {
+                var installedPackage = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(UnityBridgeServer).Assembly);
+                if (installedPackage != null && !string.IsNullOrEmpty(installedPackage.version))
+                {
+                    _cachedBridgeVersion = installedPackage.version;
+                    _cachedBridgeKind = installedPackage.name == "com.gladekit.mcp-bridge" ? "mcp" : "agenticai";
+                    _bridgeInfoLoaded = true;
+                    return (_cachedBridgeVersion, _cachedBridgeKind);
+                }
                 string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
                 string[] candidatePackages = { "com.gladekit.mcp-bridge", "com.gladekit.agenticai" };
 

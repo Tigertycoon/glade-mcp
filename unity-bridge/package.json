@@ -1,6 +1,6 @@
 {
   "name": "com.gladekit.mcp-bridge",
-  "version": "0.7.24-dev.0",
+  "version": "0.7.24-dev.1",
   "displayName": "GladeKit MCP Bridge (Multi-project preview)",
   "description": "Project-bound Unity Editor bridge for GladeKit MCP. Supports simultaneous Unity projects with separate ports, stable project identities, and fail-closed access tokens.",
   "unity": "2021.3",

@@ -40,6 +40,9 @@ from .tools.task_filter import get_relevant_tool_summary
 logger = logging.getLogger("gladekit-mcp")
 
 _INSTRUCTIONS = (
+    "Unity reload recovery: never kill or restart the editor for bridge timeouts without explicit user authorization. "
+    "Use wait_for_unity (up to 60s per call; repeat during longer imports). A bridge outage is not proof of a closed editor. "
+    "After an interrupted mutation, inspect the target before retrying; it may already have executed. "
     "You are connected to a live game-engine editor (Unity or Godot) via GladeKit. "
     "Use the tools exposed in this session for all engine work: scene and node "
     "creation, scripts, materials, physics, UI, lighting, audio, and animation. "
@@ -78,6 +81,15 @@ def _current_session_memory() -> list[str]:
 # ── Meta-tools ────────────────────────────────────────────────────────────────
 
 _META_TOOLS = [
+    types.Tool(
+        name="wait_for_unity",
+        description=("Wait for the assigned Unity editor to become ready after script reload/import. "
+                     "Read-only: never restarts Unity or replays a mutation. Returns READY, busy/unavailable, "
+                     "or a project-binding error. Repeat bounded waits if still busy; keep Unity open."),
+        inputSchema={"type": "object", "properties": {
+            "timeoutSeconds": {"type": "number", "minimum": 1, "maximum": 60, "default": 30}
+        }},
+    ),
     types.Tool(
         name="get_relevant_tools",
         description=(
@@ -240,6 +252,10 @@ async def _handle_tool_call(
 ) -> list[types.ContentBlock]:
     """Dispatch a tool call to the Unity bridge or handle meta-tools."""
     arguments = arguments or {}
+
+    if name == "wait_for_unity":
+        result = await bridge.wait_for_unity(timeout_seconds=arguments.get("timeoutSeconds", 30))
+        return [types.TextContent(type="text", text=json.dumps(result))]
 
     # ── get_relevant_tools ────────────────────────────────────────────────────
     if name == "get_relevant_tools":
