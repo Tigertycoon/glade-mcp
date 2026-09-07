@@ -117,6 +117,11 @@ the production socket fix with the affected Unity installation's Mono runtime.
 `scripts/Test-UnityBridgeCompile.ps1` compiles the fork using a project's existing
 compiler response file and writes its output only to a temporary directory.
 
+The dev.1 candidate passed three live script reloads in Smaller Games on
+2026-09-08, plus a main-thread busy-health test and fixture cleanup reload,
+without restarting Unity. See [RELOAD-RECOVERY.md](RELOAD-RECOVERY.md) for exact
+versions, measured timings, reproducible checks and remaining release gates.
+
 After every project has its scoped entry, disable the old global shared
 `gladekit-unity` endpoint. Leaving it enabled would retain an ambiguous route.
 

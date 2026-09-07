@@ -1,0 +1,5 @@
+{
+  "name": "GladeKitReloadValidation",
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false
+}

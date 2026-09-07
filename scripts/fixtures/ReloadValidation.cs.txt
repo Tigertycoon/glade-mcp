@@ -1,0 +1,69 @@
+using System;
+using System.IO;
+using System.Threading;
+using UnityEditor;
+using UnityEngine;
+
+// Temporary opt-in live test. Install only into Assets/GladeKitReloadValidation.
+// Output and commands stay in Library; cleanup removes only this fixture folder.
+[InitializeOnLoad]
+internal static class GladeKitReloadValidation
+{
+    private const int Revision = 1;
+    private const string AssetFolder = "Assets/GladeKitReloadValidation";
+    private static readonly string Output = Path.GetFullPath("Library/GladeKitReloadValidation");
+
+    [Serializable]
+    private sealed class Receipt
+    {
+        public string state;
+        public string utc;
+        public string projectPath;
+        public int pid;
+        public int revision;
+    }
+
+    static GladeKitReloadValidation()
+    {
+        EditorApplication.delayCall += () => Record("ready-" + Revision);
+        EditorApplication.update += Tick;
+    }
+
+    private static void Record(string state)
+    {
+        Directory.CreateDirectory(Output);
+        var receipt = new Receipt
+        {
+            state = state,
+            utc = DateTime.UtcNow.ToString("O"),
+            projectPath = Path.GetFullPath(Path.Combine(Application.dataPath, "..")),
+            pid = System.Diagnostics.Process.GetCurrentProcess().Id,
+            revision = Revision
+        };
+        File.WriteAllText(Path.Combine(Output, state + ".json"), JsonUtility.ToJson(receipt, true));
+    }
+
+    private static void Tick()
+    {
+        string path = Path.Combine(Output, "command.txt");
+        if (!File.Exists(path)) return;
+        string command = File.ReadAllText(path).Trim();
+        File.Delete(path);
+        if (command == "block")
+        {
+            Record("block-started");
+            Thread.Sleep(5000);
+            Record("block-done");
+        }
+        else if (command == "cleanup")
+        {
+            EditorApplication.update -= Tick;
+            bool removed = AssetDatabase.DeleteAsset(AssetFolder);
+            Record(removed ? "cleanup-done" : "cleanup-failed");
+        }
+        else
+        {
+            Record("unknown-command");
+        }
+    }
+}
